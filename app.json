@@ -52,12 +52,6 @@
         {
           "iosUrlScheme": "com.googleusercontent.apps.448991830808-ocr9rlrbmla6m5g2pr3c9ea59pson6su"
         }
-      ],
-      [
-        "expo-notifications",
-        {
-          "color": "#0A7CFF"
-        }
       ]
     ],
     "experiments": {
