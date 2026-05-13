@@ -61,6 +61,7 @@ export function SocketProvider({ children }: { children: React.ReactNode }) {
       reconnectionDelay: 1000,
       reconnectionDelayMax: 5000,
       randomizationFactor: 0.5,
+      path: '/socket.io',
     })
 
     newSocket.on('connect', () => {
@@ -69,14 +70,16 @@ export function SocketProvider({ children }: { children: React.ReactNode }) {
 
       const queue = useChatStore.getState().offlineQueue
       queue.forEach((msg) => {
-        newSocket.emit('send_message', {
+        const payload = {
           conversationId: msg.conversationId,
           content: msg.content,
           type: 'text',
           signalType: 0,
-          clientMessageId: msg.id,
-          ...(msg.replyToId ? { replyToId: msg.replyToId } : {}),
-        })
+          ...(msg.replyToId && { replyToId: msg.replyToId }),
+        }
+
+        newSocket.emit('send_message', payload)
+        useChatStore.getState().dequeueOfflineMessage(msg.id)
       })
     })
 
@@ -86,14 +89,103 @@ export function SocketProvider({ children }: { children: React.ReactNode }) {
       console.log('🔌 Socket disconnected!')
     })
 
+    newSocket.on('connect_error', (error) => {
+      setIsConnected(false)
+      console.error('🔌 Socket connection error:', {
+        message: error.message,
+        url: process.env.EXPO_PUBLIC_WS_URL || 'http://localhost:3000',
+        path: '/socket.io',
+      })
+    })
+
     // Debug: Log ALL events to see what's coming through
     newSocket.onAny((eventName, ...args) => {
       console.log('📡 Socket event:', eventName, args)
     })
 
+    const upsertMessageQuery = (message: Message) => {
+      queryClient.setQueryData<InfiniteData<Message[]> | Message[] | undefined>(
+        queryKeys.conversations.messages(message.conversationId),
+        (oldData) => {
+          if (!oldData) {
+            return {
+              pages: [[message]],
+              pageParams: [undefined],
+            } as InfiniteData<Message[]>
+          }
+
+          const mergePage = (page: Message[]) => {
+            const existingIndex = page.findIndex((item) => item.id === message.id)
+
+            if (existingIndex === -1) {
+              return [message, ...page]
+            }
+
+            return page.map((item, index) => (index === existingIndex ? message : item))
+          }
+
+          if ('pages' in oldData) {
+            const exists = oldData.pages.some((page) => page.some((item) => item.id === message.id))
+
+            if (exists) {
+              return {
+                ...oldData,
+                pages: oldData.pages.map((page) =>
+                  page.map((item) => (item.id === message.id ? message : item)),
+                ),
+              }
+            }
+
+            const [firstPage = [], ...restPages] = oldData.pages
+            return {
+              ...oldData,
+              pages: [mergePage(firstPage), ...restPages],
+            }
+          }
+
+          if (Array.isArray(oldData)) {
+            return mergePage(oldData)
+          }
+
+          return oldData
+        },
+      )
+    }
+
+    const reconcileOptimisticMessage = (message: Message) => {
+      const currentUser = useAuthStore.getState().user
+
+      if (!currentUser?.id || message.senderId !== currentUser.id) {
+        return
+      }
+
+      const store = useChatStore.getState()
+      const pendingMsgs = store.optimisticMessages[message.conversationId] || []
+      const tempMessages = pendingMsgs.filter((pending) => pending.id.startsWith('temp-'))
+      const replyToId = message.replyToId ?? message.reply_to_id ?? null
+
+      const exactMatch = tempMessages.find(
+        (pending) =>
+          pending.senderId === message.senderId &&
+          pending.content === message.content &&
+          pending.type === message.type &&
+          (pending.replyToId ?? null) === replyToId,
+      )
+
+      const fallbackMatch = tempMessages.length === 1 ? tempMessages[0] : undefined
+      const match = exactMatch ?? fallbackMatch
+
+      if (match) {
+        store.confirmMessage(match.id, message)
+      }
+    }
+
     newSocket.on('new_message', (message: Message) => {
       const currentUser = useAuthStore.getState().user
       const conversationId = message.conversationId
+      const isOwnMessage = currentUser?.id === message.senderId
+      const isPendingEcho =
+        String((message as { status?: string }).status || '').toLowerCase() === 'sending'
 
       console.log('🚨 [DEBUG SOCKET] Nhận tin nhắn mới:', message)
 
@@ -157,11 +249,22 @@ export function SocketProvider({ children }: { children: React.ReactNode }) {
         })
       }, 100)
 
-      if (currentUser?.id && message.senderId !== currentUser.id) {
+      if (!isOwnMessage || !isPendingEcho) {
+        upsertMessageQuery(message)
+      }
+
+      if (!isOwnMessage) {
         queryClient.refetchQueries({
           queryKey: queryKeys.conversations.messages(conversationId),
         })
+        return
       }
+
+      if (isPendingEcho) {
+        return
+      }
+
+      reconcileOptimisticMessage(message)
     })
 
     newSocket.on('conversation_updated', (conversation: Conversation) => {
@@ -187,17 +290,10 @@ export function SocketProvider({ children }: { children: React.ReactNode }) {
     })
 
     newSocket.on('message_synced', (message: Message) => {
+      upsertMessageQuery(message)
+
       if (user?.id && message.senderId === user.id) {
-        const store = useChatStore.getState()
-        if (message.clientMessageId) {
-          store.confirmMessage(message.clientMessageId, message)
-          store.dequeueOfflineMessage(message.clientMessageId)
-        } else {
-          queryClient.invalidateQueries({
-            queryKey: queryKeys.conversations.messages(message.conversationId),
-          })
-        }
-        // Don't invalidate - message is confirmed locally
+        reconcileOptimisticMessage(message)
       } else {
         queryClient.invalidateQueries({
           queryKey: queryKeys.conversations.messages(message.conversationId),
@@ -205,34 +301,13 @@ export function SocketProvider({ children }: { children: React.ReactNode }) {
       }
     })
 
-    newSocket.on(
-      'message_failed',
-      (
-        payload:
-          | string
-          | {
-              conversationId?: string
-              clientMessageId?: string
-            },
-      ) => {
-        const store = useChatStore.getState()
+    newSocket.on('message_failed', (messageId: string) => {
+      const store = useChatStore.getState()
 
-        if (typeof payload === 'string') {
-          Object.entries(store.optimisticMessages).forEach(([conversationId, messages]) => {
-            if (messages.some((message) => message.id === payload)) {
-              store.markMessageFailed(conversationId, payload)
-              store.dequeueOfflineMessage(payload)
-            }
-          })
-          return
-        }
-
-        if (payload.conversationId && payload.clientMessageId) {
-          store.markMessageFailed(payload.conversationId, payload.clientMessageId)
-          store.dequeueOfflineMessage(payload.clientMessageId)
-        }
-      },
-    )
+      Object.keys(store.optimisticMessages).forEach((conversationId) => {
+        store.removeOptimisticMessage(conversationId, messageId)
+      })
+    })
 
     newSocket.on('user_typing', ({ conversationId, userId, isTyping }) => {
       setTyping(conversationId, userId, isTyping)
