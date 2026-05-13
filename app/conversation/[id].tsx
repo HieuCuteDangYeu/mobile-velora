@@ -25,9 +25,9 @@ import { MessageInput } from '../../src/components/chat/MessageInput'
 import { queryKeys } from '../../src/constants/queryKeys'
 import { useRecallMessage } from '../../src/hooks/useMessageActions'
 import { useMessages, useSendMessage } from '../../src/hooks/useMessages'
+import { cn } from '../../src/lib/cn'
 import { useSocket } from '../../src/providers/SocketProvider'
 import { useAuthStore } from '../../src/stores/authStore'
-import { useCallStore } from '../../src/stores/callStore'
 import { useChatStore } from '../../src/stores/chatStore'
 
 import type { ChatParticipant, Conversation, Message } from '../../src/types/conversation.types'
@@ -105,10 +105,9 @@ export default function ChatScreen() {
     typingUsers,
     replyToMessage,
     setReplyToMessage,
-    isBotConversation,
-    pruneOptimisticMessages,
+    confirmMessage,
+    dequeueOfflineMessage,
   } = useChatStore()
-  const isBot = isBotConversation(id as string)
   const queryClient = useQueryClient()
 
   const { socket } = useSocket()
@@ -116,7 +115,6 @@ export default function ChatScreen() {
 
   const { data, isLoading, fetchNextPage, hasNextPage } = useMessages(id as string)
   const { mutate: sendMessage } = useSendMessage(id as string)
-  // Bot messages are sent via the same WebSocket sendMessage hook
   const { mutate: recallMessage } = useRecallMessage(id as string)
   const [expandedMessageId, setExpandedMessageId] = useState<string | null>(null)
 
@@ -126,8 +124,6 @@ export default function ChatScreen() {
 
   const serverMessages = (data?.pages.flat() as Message[]) || []
   const localOptimistic = optimisticMessages[id as string] || []
-
-  const startCall = useCallStore((state) => state.startCall)
 
   const allMessages = useMemo(() => {
     const serverIds = new Set(serverMessages.map((m: Message) => m?.id))
@@ -148,13 +144,7 @@ export default function ChatScreen() {
       (a, b) => new Date(b?.createdAt).getTime() - new Date(a?.createdAt).getTime(),
     )
 
-  useEffect(() => {
-    if (!id || serverMessages.length === 0) return
-
-    pruneOptimisticMessages(id as string, serverMessages)
-  }, [id, pruneOptimisticMessages, serverMessages])
-
-  const prevFirstMessageId = useRef(allMessages[0]?.id)
+    const dedupedMessages = new Map<string, Message>()
 
     combinedMessages.forEach((message) => {
       if (!message?.id) return
@@ -272,16 +262,6 @@ export default function ChatScreen() {
     }
   }, [socket, otherUserId, currentConversation?.isGroup])
 
-  const handleVoiceCall = () => {
-    startCall(id as string, displayName, false, avatarUrl)
-    router.push(`/call/${id}?type=voice` as never)
-  }
-
-  const handleVideoCall = () => {
-    startCall(id as string, displayName, true, avatarUrl)
-    router.push(`/call/${id}?type=video` as never)
-  }
-
   const handleSendMedia = async (
     uri: string,
     type: 'image' | 'file',
@@ -355,23 +335,6 @@ export default function ChatScreen() {
       socket?.emit('typing_stop', id)
     },
     [sendMessage, socket, id],
-  )
-
-  const handleSend = useCallback(
-    (text: string, replyToId?: string) => {
-      if (isBot) {
-        sendBotMessage({ content: text })
-        if (typingTimeoutRef.current) {
-          clearTimeout(typingTimeoutRef.current)
-          typingTimeoutRef.current = null
-        }
-        socket?.emit('typing_stop', id)
-        return
-      }
-
-      handleSendText(text, replyToId)
-    },
-    [handleSendText, id, isBot, sendBotMessage, socket],
   )
 
   const handleRecall = useCallback(
@@ -538,19 +501,8 @@ export default function ChatScreen() {
                   {displayName.charAt(0).toUpperCase()}
                 </Text>
               </View>
-            </TouchableOpacity>
+            )}
           </View>
-
-          {!isBot && (
-            <View className="flex-row items-center gap-4 pr-2">
-              <TouchableOpacity className="items-center justify-center" onPress={handleVoiceCall}>
-                <MaterialIcons name="call" size={24} color="#0A7CFF" />
-              </TouchableOpacity>
-              <TouchableOpacity className="items-center justify-center" onPress={handleVideoCall}>
-                <MaterialIcons name="videocam" size={26} color="#0A7CFF" />
-              </TouchableOpacity>
-            </View>
-          )}
         </View>
 
         <View className="flex-1">
@@ -629,18 +581,16 @@ export default function ChatScreen() {
           )}
         </View>
 
-        <MessageInput
-          onSend={(text, replyToId) => {
-            // Unified send path for both bot and user conversations
-            sendMessage({ content: text, ...(replyToId ? { replyToId } : {}) })
-            socket?.emit('typing_stop', id)
-          }}
-          onSendMedia={handleSendMedia}
-          onChangeText={handleTyping}
-          replyTo={replyToMessage}
-          onCancelReply={handleCancelReply}
-        />
-      </Animated.View>
+        <KeyboardStickyView offset={{ opened: insets.bottom }}>
+          <MessageInput
+            onSend={handleSendText}
+            onSendMedia={handleSendMedia}
+            onChangeText={handleTyping}
+            replyTo={replyToMessage}
+            onCancelReply={handleCancelReply}
+          />
+        </KeyboardStickyView>
+      </View>
     </SafeAreaView>
   )
 }

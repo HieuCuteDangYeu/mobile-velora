@@ -38,7 +38,14 @@ export function useMessages(conversationId: string) {
       conversationApi.getMessages(conversationId, pageParam ? { cursor: pageParam as string } : {}),
     getNextPageParam: (lastPage) => {
       if (!lastPage || lastPage.length === 0) return undefined
-      return lastPage[0].id
+
+      const oldestMessage = lastPage.reduce((oldest, current) => {
+        return new Date(current.createdAt).getTime() < new Date(oldest.createdAt).getTime()
+          ? current
+          : oldest
+      }, lastPage[0])
+
+      return oldestMessage.id
     },
     initialPageParam: undefined as string | undefined,
   })
@@ -52,11 +59,15 @@ export function useSendMessage(conversationId: string) {
   const queryClient = useQueryClient()
 
   return useMutation({
-    mutationFn: async ({ content, replyToId }: { content: string; replyToId?: string }) => {
+    mutationFn: async (variables: SendMessageVariables) => {
+      const { content, replyToId } = variables
+      const resolvedClientMessageId = ensureClientMessageId(variables)
+
       if (!socket) {
         console.warn('[Socket] send_message queued: socket is not initialized')
         return { pending: true }
       }
+
       if (!socket.connected) {
         console.warn('[Socket] send_message queued: socket is disconnected', {
           socketId: socket.id,
@@ -105,6 +116,8 @@ export function useSendMessage(conversationId: string) {
     },
     onMutate: async (variables: SendMessageVariables) => {
       if (!user) return
+
+      const { content, replyToId } = variables
       const now = new Date().toISOString()
       const tempId = ensureClientMessageId(variables)
 
@@ -138,15 +151,12 @@ export function useSendMessage(conversationId: string) {
       }
 
       addOptimisticMessage(conversationId, tempMessage)
-
-      if (!socket || !socket.connected) {
-        enqueueOfflineMessage({
-          id: tempId,
-          conversationId,
-          content,
-          ...(replyToId && { replyToId }),
-        })
-      }
+      enqueueOfflineMessage({
+        id: tempId,
+        conversationId,
+        content,
+        ...(replyToId ? { replyToId } : {}),
+      })
 
       queryClient.setQueryData<Conversation[] | undefined>(
         queryKeys.conversations.all,
@@ -170,6 +180,12 @@ export function useSendMessage(conversationId: string) {
       )
 
       return { tempId }
+    },
+    onError: (_error, _variables, context) => {
+      const { tempId } = context || {}
+      if (tempId) {
+        markMessageFailed(conversationId, tempId)
+      }
     },
   })
 }

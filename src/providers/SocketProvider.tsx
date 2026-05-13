@@ -75,11 +75,11 @@ export function SocketProvider({ children }: { children: React.ReactNode }) {
           content: msg.content,
           type: 'text',
           signalType: 0,
-          ...(msg.replyToId && { replyToId: msg.replyToId }),
+          clientMessageId: msg.id,
+          ...(msg.replyToId ? { replyToId: msg.replyToId } : {}),
         }
 
         newSocket.emit('send_message', payload)
-        useChatStore.getState().dequeueOfflineMessage(msg.id)
       })
     })
 
@@ -293,7 +293,13 @@ export function SocketProvider({ children }: { children: React.ReactNode }) {
       upsertMessageQuery(message)
 
       if (user?.id && message.senderId === user.id) {
-        reconcileOptimisticMessage(message)
+        const store = useChatStore.getState()
+        if (message.clientMessageId) {
+          store.confirmMessage(message.clientMessageId, message)
+          store.dequeueOfflineMessage(message.clientMessageId)
+        } else {
+          reconcileOptimisticMessage(message)
+        }
       } else {
         queryClient.invalidateQueries({
           queryKey: queryKeys.conversations.messages(message.conversationId),
@@ -301,13 +307,34 @@ export function SocketProvider({ children }: { children: React.ReactNode }) {
       }
     })
 
-    newSocket.on('message_failed', (messageId: string) => {
-      const store = useChatStore.getState()
+    newSocket.on(
+      'message_failed',
+      (
+        payload:
+          | string
+          | {
+              conversationId?: string
+              clientMessageId?: string
+            },
+      ) => {
+        const store = useChatStore.getState()
 
-      Object.keys(store.optimisticMessages).forEach((conversationId) => {
-        store.removeOptimisticMessage(conversationId, messageId)
-      })
-    })
+        if (typeof payload === 'string') {
+          Object.entries(store.optimisticMessages).forEach(([conversationId, messages]) => {
+            if (messages.some((message) => message.id === payload)) {
+              store.markMessageFailed(conversationId, payload)
+              store.dequeueOfflineMessage(payload)
+            }
+          })
+          return
+        }
+
+        if (payload.conversationId && payload.clientMessageId) {
+          store.markMessageFailed(payload.conversationId, payload.clientMessageId)
+          store.dequeueOfflineMessage(payload.clientMessageId)
+        }
+      },
+    )
 
     newSocket.on('user_typing', ({ conversationId, userId, isTyping }) => {
       setTyping(conversationId, userId, isTyping)
