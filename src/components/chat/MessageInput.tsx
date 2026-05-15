@@ -86,7 +86,7 @@ const MessageInputComponent = function MessageInput(
       }
 
       const result = await ImagePicker.launchImageLibraryAsync({
-        mediaTypes: ImagePicker.MediaTypeOptions.Images,
+        mediaTypes: ['images'],
         allowsEditing: false,
         quality: 0.8,
       })
@@ -164,8 +164,6 @@ const MessageInputComponent = function MessageInput(
             placeholderTextColor="#A6A6A6"
             multiline
             maxLength={1000}
-            onBlur={() => onFocusChange?.(false)}
-            onFocus={() => onFocusChange?.(true)}
           />
 
           <TouchableOpacity
