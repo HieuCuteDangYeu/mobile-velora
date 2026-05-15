@@ -34,7 +34,6 @@ export function SocketProvider({ children }: { children: React.ReactNode }) {
 
   const [socket, setSocket] = useState<Socket | null>(null)
   const [isConnected, setIsConnected] = useState(false)
-  const socketRef = useRef<Socket | null>(null)
 
   const requestPresence = useCallback(
     (userIds: string[], options?: { conversationId?: string }) => {
@@ -68,11 +67,12 @@ export function SocketProvider({ children }: { children: React.ReactNode }) {
       return
     }
 
-    if (!isAuthenticated || !user?.id) {
+    if (!isAuthenticated || !userId) {
       setSocket((currentSocket) => {
         currentSocket?.disconnect()
         return null
       })
+      setIsConnected(false)
       useChatStore.getState().clearOnlineUsers()
       return
     }
@@ -149,7 +149,7 @@ export function SocketProvider({ children }: { children: React.ReactNode }) {
       joinedConversationIds.clear()
     })
 
-    newSocket.on('connect_error', () => {
+    newSocket.on('connect_error', (error) => {
       setIsConnected(false)
       useChatStore.getState().clearOnlineUsers()
       console.error('🔌 Socket connection error:', {
@@ -748,19 +748,14 @@ export function SocketProvider({ children }: { children: React.ReactNode }) {
 
     newSocket.on('call:incoming', (_payload) => {})
 
-    socketRef.current = newSocket
     setSocket(newSocket)
 
     return () => {
       unsubscribeQueryCache()
       newSocket.removeAllListeners()
       newSocket.disconnect()
-
-      if (socketRef.current === newSocket) {
-        socketRef.current = null
-      }
     }
-  }, [isAuthenticated, user?.id, isLoading, queryClient])
+  }, [isAuthenticated, isLoading, queryClient, userId])
 
   return (
     <SocketContext.Provider value={{ socket, isConnected, requestPresence }}>
