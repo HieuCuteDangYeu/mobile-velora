@@ -164,6 +164,8 @@ const MessageInputComponent = function MessageInput(
             placeholderTextColor="#A6A6A6"
             multiline
             maxLength={1000}
+            onBlur={() => onFocusChange?.(false)}
+            onFocus={() => onFocusChange?.(true)}
           />
 
           <TouchableOpacity
